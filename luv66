@@ -2,7 +2,6 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Callable
 import json
-import xml.etree.ElementTree as ET
 
 
 class Logger:
@@ -38,11 +37,13 @@ class TypeCharCommand(Command):
         self._last_typed: str = ""
 
     def execute(self) -> str:
+        # дописываем символ в буфер текста и запоминаем временное значение
         self.buffer.text += self.char
         self._last_typed = self.char
         return self.buffer.text
 
     def undo(self) -> str:
+        # удаляем последний символ из буфера текста и сбрасываем временное поле
         if self.buffer.text:
             self.buffer.text = self.buffer.text[:-1]
         self._last_typed = ""
@@ -90,7 +91,7 @@ class Keyboard:
         self._redo_stack: list[Command] = []
 
     def bind(self, key: str, command: Command) -> None:
-        # добавляем или перезаписываем привязку клавиши
+        # добавляем новую или перезаписываем существующую привязку клавиши
         self._bindings[key] = command
 
     def get_bindings(self) -> dict[str, Command]:
@@ -126,7 +127,6 @@ class Keyboard:
         self.logger.log_event("redo", result)
 
     def clear_history(self) -> None:
-        # полная очистка истории отличается от пошагового undo
         self._undo_stack.clear()
         self._redo_stack.clear()
 
@@ -134,7 +134,7 @@ class Keyboard:
 class CommandSerializer:
     def __init__(self, buffer: TextBuffer) -> None:
         self.buffer = buffer
-        # словарь-реестр для создания команд по строковому типу
+        # словарь-реестр для создания команд по строковому имени типа
         self._registry: dict[str, Callable[[dict], Command]] = {
             "TypeCharCommand": lambda data: TypeCharCommand(
                 char=data["symbol"], buffer=self.buffer
@@ -148,7 +148,6 @@ class CommandSerializer:
     def to_dict(self, command: Command) -> dict:
         cmd_type = type(command).__name__
         if isinstance(command, TypeCharCommand):
-            # переименовываем char в symbol и пропускаем временное поле _last_typed
             return {"type": cmd_type, "symbol": command.char}
         return {"type": cmd_type}
 
@@ -188,7 +187,7 @@ class JsonStorage(IFileStorage):
 
 class TextStorage(IFileStorage):
     def save(self, data: dict, filepath: str) -> None:
-        # храним в простом текстовом формате key|type|symbol
+        # сохраняем строки в формате клавиша|тип|символ
         lines: list[str] = []
         for key, payload in data.items():
             cmd_type = payload.get("type", "")
@@ -213,29 +212,6 @@ class TextStorage(IFileStorage):
         return result
 
 
-class XmlStorage(IFileStorage):
-    def save(self, data: dict, filepath: str) -> None:
-        root = ET.Element("bindings")
-        for key, payload in data.items():
-            item = ET.SubElement(root, "binding", key=key, type=payload.get("type", ""))
-            if "symbol" in payload:
-                item.set("symbol", str(payload["symbol"]))
-        tree = ET.ElementTree(root)
-        ET.indent(tree, space="  ")
-        tree.write(filepath, encoding="utf-8", xml_declaration=True)
-
-    def load(self, filepath: str) -> dict:
-        root = ET.parse(filepath).getroot()
-        result: dict[str, dict] = {}
-        for item in root.findall("binding"):
-            key = item.attrib["key"]
-            entry: dict = {"type": item.attrib["type"]}
-            if "symbol" in item.attrib:
-                entry["symbol"] = item.attrib["symbol"]
-            result[key] = entry
-        return result
-
-
 class KeyboardStateSaver:
     def __init__(self, storage: IFileStorage, serializer: CommandSerializer) -> None:
         self.storage = storage
@@ -255,7 +231,6 @@ def run_demo() -> None:
     buffer = TextBuffer()
     kb = Keyboard(logger=logger, buffer=buffer)
 
-    # 1. добавление и изменение ассоциаций клавиш
     kb.bind("a", TypeCharCommand("a", buffer))
     kb.bind("b", TypeCharCommand("b", buffer))
     kb.bind("c", TypeCharCommand("c", buffer))
@@ -263,11 +238,10 @@ def run_demo() -> None:
     kb.bind("ctrl++", VolumeUpCommand())
     kb.bind("ctrl+-", VolumeDownCommand())
     kb.bind("ctrl+p", MediaPlayerCommand())
-    # меняем привязку клавиши d на другую команду, а затем возвращаем символ d
+    # меняем привязку клавиши d на другую команду, а затем возвращаем обратно
     kb.bind("d", MuteCommand())
     kb.bind("d", TypeCharCommand("d", buffer))
 
-    # 2. выполнение команд, многократные undo и redo (как в примере вывода)
     kb.press("a")
     kb.press("b")
     kb.press("c")
@@ -281,9 +255,8 @@ def run_demo() -> None:
     kb.undo()
     kb.undo()
 
-    # 3. сохранение состояния в json и text, проверка сериализации и восстановление
     serializer = CommandSerializer(buffer)
-    print("\n--- сериализованный словарь (переименование char -> symbol) ---")
+    print("\nсериализованный словарь")
     print(json.dumps(serializer.bindings_to_dict(kb.get_bindings()), ensure_ascii=False, indent=2))
 
     json_saver = KeyboardStateSaver(storage=JsonStorage(), serializer=serializer)
@@ -292,18 +265,17 @@ def run_demo() -> None:
     text_saver = KeyboardStateSaver(storage=TextStorage(), serializer=serializer)
     text_saver.save_bindings(kb.get_bindings(), "bindings.txt")
 
-    # имитируем перезапуск: создаём новый буфер и новую клавиатуру
     restored_buffer = TextBuffer()
     restored_kb = Keyboard(logger=logger, buffer=restored_buffer)
     restored_serializer = CommandSerializer(restored_buffer)
     restored_saver = KeyboardStateSaver(storage=JsonStorage(), serializer=restored_serializer)
     restored_kb._bindings = restored_saver.load_bindings("bindings.json")
 
-    print("\n--- восстановленная клавиатура после 'перезапуска' ---")
+    print("\nпроверка восстановленной клавиатуры")
     restored_kb.press("a")
     restored_kb.press("d")
-    print("итоговый буфер восстановленной клавиатуры:", repr(restored_buffer.text))
-    print("\n--- содержимое файла keyboard_log.txt ---")
+    print("Итоговый текст в восстановленном буфере:", repr(restored_buffer.text))
+    print("\nсодержимое файла keyboard_log.txt")
     print(Path("keyboard_log.txt").read_text(encoding="utf-8"))
 
 
