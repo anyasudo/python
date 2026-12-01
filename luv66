@@ -1,0 +1,311 @@
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Callable
+import json
+import xml.etree.ElementTree as ET
+
+
+class Logger:
+    def __init__(self, log_file: str = "keyboard_log.txt") -> None:
+        self.log_file = Path(log_file)
+        self.log_file.write_text("", encoding="utf-8")
+
+    def log_event(self, console_msg: str, file_msg: str) -> None:
+        print(console_msg)
+        with self.log_file.open("a", encoding="utf-8") as f:
+            f.write(file_msg + "\n")
+
+
+class TextBuffer:
+    def __init__(self) -> None:
+        self.text: str = ""
+
+
+class Command(ABC):
+    @abstractmethod
+    def execute(self) -> str:
+        pass
+
+    @abstractmethod
+    def undo(self) -> str:
+        pass
+
+
+class TypeCharCommand(Command):
+    def __init__(self, char: str, buffer: TextBuffer) -> None:
+        self.char = char
+        self.buffer = buffer
+        self._last_typed: str = ""
+
+    def execute(self) -> str:
+        self.buffer.text += self.char
+        self._last_typed = self.char
+        return self.buffer.text
+
+    def undo(self) -> str:
+        if self.buffer.text:
+            self.buffer.text = self.buffer.text[:-1]
+        self._last_typed = ""
+        return self.buffer.text
+
+
+class VolumeUpCommand(Command):
+    def execute(self) -> str:
+        return "volume increased +20%"
+
+    def undo(self) -> str:
+        return "volume decreased -20%"
+
+
+class VolumeDownCommand(Command):
+    def execute(self) -> str:
+        return "volume decreased -20%"
+
+    def undo(self) -> str:
+        return "volume increased +20%"
+
+
+class MediaPlayerCommand(Command):
+    def execute(self) -> str:
+        return "media player launched"
+
+    def undo(self) -> str:
+        return "media player closed"
+
+
+class MuteCommand(Command):
+    def execute(self) -> str:
+        return "audio muted"
+
+    def undo(self) -> str:
+        return "audio unmuted"
+
+
+class Keyboard:
+    def __init__(self, logger: Logger, buffer: TextBuffer) -> None:
+        self.logger = logger
+        self.buffer = buffer
+        self._bindings: dict[str, Command] = {}
+        self._undo_stack: list[Command] = []
+        self._redo_stack: list[Command] = []
+
+    def bind(self, key: str, command: Command) -> None:
+        # добавляем или перезаписываем привязку клавиши
+        self._bindings[key] = command
+
+    def get_bindings(self) -> dict[str, Command]:
+        return dict(self._bindings)
+
+    def press(self, key: str) -> None:
+        command = self._bindings.get(key)
+        if command is None:
+            self.logger.log_event(f"{key} (unbound)", f"{key} (unbound)")
+            return
+        result = command.execute()
+        self._undo_stack.append(command)
+        self._redo_stack.clear()
+        self.logger.log_event(key, result)
+
+    def undo(self) -> None:
+        if not self._undo_stack:
+            self.logger.log_event("undo (empty)", "undo (empty)")
+            return
+        command = self._undo_stack.pop()
+        result = command.undo()
+        self._redo_stack.append(command)
+        file_msg = result if result else "(empty)"
+        self.logger.log_event("undo", file_msg)
+
+    def redo(self) -> None:
+        if not self._redo_stack:
+            self.logger.log_event("redo (empty)", "redo (empty)")
+            return
+        command = self._redo_stack.pop()
+        result = command.execute()
+        self._undo_stack.append(command)
+        self.logger.log_event("redo", result)
+
+    def clear_history(self) -> None:
+        # полная очистка истории отличается от пошагового undo
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+
+
+class CommandSerializer:
+    def __init__(self, buffer: TextBuffer) -> None:
+        self.buffer = buffer
+        # словарь-реестр для создания команд по строковому типу
+        self._registry: dict[str, Callable[[dict], Command]] = {
+            "TypeCharCommand": lambda data: TypeCharCommand(
+                char=data["symbol"], buffer=self.buffer
+            ),
+            "VolumeUpCommand": lambda data: VolumeUpCommand(),
+            "VolumeDownCommand": lambda data: VolumeDownCommand(),
+            "MediaPlayerCommand": lambda data: MediaPlayerCommand(),
+            "MuteCommand": lambda data: MuteCommand(),
+        }
+
+    def to_dict(self, command: Command) -> dict:
+        cmd_type = type(command).__name__
+        if isinstance(command, TypeCharCommand):
+            # переименовываем char в symbol и пропускаем временное поле _last_typed
+            return {"type": cmd_type, "symbol": command.char}
+        return {"type": cmd_type}
+
+    def from_dict(self, data: dict) -> Command:
+        cmd_type = data["type"]
+        factory = self._registry.get(cmd_type)
+        if factory is None:
+            raise ValueError(f"неизвестный тип команды: {cmd_type}")
+        return factory(data)
+
+    def bindings_to_dict(self, bindings: dict[str, Command]) -> dict[str, dict]:
+        return {key: self.to_dict(cmd) for key, cmd in bindings.items()}
+
+    def bindings_from_dict(self, raw_bindings: dict[str, dict]) -> dict[str, Command]:
+        return {key: self.from_dict(cmd_data) for key, cmd_data in raw_bindings.items()}
+
+
+class IFileStorage(ABC):
+    @abstractmethod
+    def save(self, data: dict, filepath: str) -> None:
+        pass
+
+    @abstractmethod
+    def load(self, filepath: str) -> dict:
+        pass
+
+
+class JsonStorage(IFileStorage):
+    def save(self, data: dict, filepath: str) -> None:
+        Path(filepath).write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def load(self, filepath: str) -> dict:
+        return json.loads(Path(filepath).read_text(encoding="utf-8"))
+
+
+class TextStorage(IFileStorage):
+    def save(self, data: dict, filepath: str) -> None:
+        # храним в простом текстовом формате key|type|symbol
+        lines: list[str] = []
+        for key, payload in data.items():
+            cmd_type = payload.get("type", "")
+            symbol = payload.get("symbol", "")
+            lines.append(f"{key}|{cmd_type}|{symbol}")
+        Path(filepath).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def load(self, filepath: str) -> dict:
+        result: dict[str, dict] = {}
+        content = Path(filepath).read_text(encoding="utf-8").splitlines()
+        for line in content:
+            if not line.strip():
+                continue
+            parts = line.split("|", maxsplit=2)
+            key = parts[0]
+            cmd_type = parts[1]
+            symbol = parts[2] if len(parts) > 2 else ""
+            entry: dict = {"type": cmd_type}
+            if symbol != "":
+                entry["symbol"] = symbol
+            result[key] = entry
+        return result
+
+
+class XmlStorage(IFileStorage):
+    def save(self, data: dict, filepath: str) -> None:
+        root = ET.Element("bindings")
+        for key, payload in data.items():
+            item = ET.SubElement(root, "binding", key=key, type=payload.get("type", ""))
+            if "symbol" in payload:
+                item.set("symbol", str(payload["symbol"]))
+        tree = ET.ElementTree(root)
+        ET.indent(tree, space="  ")
+        tree.write(filepath, encoding="utf-8", xml_declaration=True)
+
+    def load(self, filepath: str) -> dict:
+        root = ET.parse(filepath).getroot()
+        result: dict[str, dict] = {}
+        for item in root.findall("binding"):
+            key = item.attrib["key"]
+            entry: dict = {"type": item.attrib["type"]}
+            if "symbol" in item.attrib:
+                entry["symbol"] = item.attrib["symbol"]
+            result[key] = entry
+        return result
+
+
+class KeyboardStateSaver:
+    def __init__(self, storage: IFileStorage, serializer: CommandSerializer) -> None:
+        self.storage = storage
+        self.serializer = serializer
+
+    def save_bindings(self, bindings: dict[str, Command], filepath: str) -> None:
+        serialized = self.serializer.bindings_to_dict(bindings)
+        self.storage.save(serialized, filepath)
+
+    def load_bindings(self, filepath: str) -> dict[str, Command]:
+        raw_data = self.storage.load(filepath)
+        return self.serializer.bindings_from_dict(raw_data)
+
+
+def run_demo() -> None:
+    logger = Logger("keyboard_log.txt")
+    buffer = TextBuffer()
+    kb = Keyboard(logger=logger, buffer=buffer)
+
+    # 1. добавление и изменение ассоциаций клавиш
+    kb.bind("a", TypeCharCommand("a", buffer))
+    kb.bind("b", TypeCharCommand("b", buffer))
+    kb.bind("c", TypeCharCommand("c", buffer))
+    kb.bind("d", TypeCharCommand("d", buffer))
+    kb.bind("ctrl++", VolumeUpCommand())
+    kb.bind("ctrl+-", VolumeDownCommand())
+    kb.bind("ctrl+p", MediaPlayerCommand())
+    # меняем привязку клавиши d на другую команду, а затем возвращаем символ d
+    kb.bind("d", MuteCommand())
+    kb.bind("d", TypeCharCommand("d", buffer))
+
+    # 2. выполнение команд, многократные undo и redo (как в примере вывода)
+    kb.press("a")
+    kb.press("b")
+    kb.press("c")
+    kb.undo()
+    kb.undo()
+    kb.redo()
+    kb.press("ctrl++")
+    kb.press("ctrl+-")
+    kb.press("ctrl+p")
+    kb.press("d")
+    kb.undo()
+    kb.undo()
+
+    # 3. сохранение состояния в json и text, проверка сериализации и восстановление
+    serializer = CommandSerializer(buffer)
+    print("\n--- сериализованный словарь (переименование char -> symbol) ---")
+    print(json.dumps(serializer.bindings_to_dict(kb.get_bindings()), ensure_ascii=False, indent=2))
+
+    json_saver = KeyboardStateSaver(storage=JsonStorage(), serializer=serializer)
+    json_saver.save_bindings(kb.get_bindings(), "bindings.json")
+
+    text_saver = KeyboardStateSaver(storage=TextStorage(), serializer=serializer)
+    text_saver.save_bindings(kb.get_bindings(), "bindings.txt")
+
+    # имитируем перезапуск: создаём новый буфер и новую клавиатуру
+    restored_buffer = TextBuffer()
+    restored_kb = Keyboard(logger=logger, buffer=restored_buffer)
+    restored_serializer = CommandSerializer(restored_buffer)
+    restored_saver = KeyboardStateSaver(storage=JsonStorage(), serializer=restored_serializer)
+    restored_kb._bindings = restored_saver.load_bindings("bindings.json")
+
+    print("\n--- восстановленная клавиатура после 'перезапуска' ---")
+    restored_kb.press("a")
+    restored_kb.press("d")
+    print("итоговый буфер восстановленной клавиатуры:", repr(restored_buffer.text))
+    print("\n--- содержимое файла keyboard_log.txt ---")
+    print(Path("keyboard_log.txt").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    run_demo()
